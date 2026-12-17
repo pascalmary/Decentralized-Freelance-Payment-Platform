@@ -195,6 +195,9 @@ pub enum ReputationError {
     NoPendingEscrowContract = 13,
     /// The rotation timelock has not elapsed yet.
     EscrowContractTimelockActive = 14,
+    /// The escrow amount normalizes to a zero weight (a zero amount, or dust
+    /// below 10^-7 of a token), so the rating could never count (#475).
+    ZeroWeight = 15,
 }
 
 // ---------------------------------------------------------------------------
@@ -415,9 +418,11 @@ impl ReputationContract {
             return Err(ReputationError::AlreadyRated);
         }
 
-        // The aggregate update is computed with checked math before any state is
-        // written, so an overflow fails the call and leaves the rating and
-        // aggregate storage untouched instead of silently clamping (#474).
+        // Everything that can fail is computed before any state is written, so
+        // a rejected rating leaves the rating and aggregate storage untouched.
+        // A rating whose weight normalizes to zero would be stored but never
+        // counted, so it is rejected instead (#475). The aggregate uses checked
+        // math: overflow is an error, never a silent clamp (#474).
         let counted_key = DataKey::RatingCounted(ratee.clone(), rater.clone(), escrow_id);
         let already_counted = env.storage().persistent().has(&counted_key);
         let new_aggregate = if already_counted {
@@ -425,26 +430,25 @@ impl ReputationContract {
         } else {
             let weight = Self::normalized_weight(&env, &escrow.token, escrow.total_amount)?;
             if weight == 0 {
-                None
-            } else {
-                let mut aggregate = Self::get_aggregate(env.clone(), ratee.clone());
-                let weighted_score = (score as u64)
-                    .checked_mul(weight)
-                    .ok_or(ReputationError::Overflow)?;
-                aggregate.total_score = aggregate
-                    .total_score
-                    .checked_add(weighted_score)
-                    .ok_or(ReputationError::Overflow)?;
-                aggregate.weight = aggregate
-                    .weight
-                    .checked_add(weight)
-                    .ok_or(ReputationError::Overflow)?;
-                aggregate.count = aggregate
-                    .count
-                    .checked_add(1)
-                    .ok_or(ReputationError::Overflow)?;
-                Some(aggregate)
+                return Err(ReputationError::ZeroWeight);
             }
+            let mut aggregate = Self::get_aggregate(env.clone(), ratee.clone());
+            let weighted_score = (score as u64)
+                .checked_mul(weight)
+                .ok_or(ReputationError::Overflow)?;
+            aggregate.total_score = aggregate
+                .total_score
+                .checked_add(weighted_score)
+                .ok_or(ReputationError::Overflow)?;
+            aggregate.weight = aggregate
+                .weight
+                .checked_add(weight)
+                .ok_or(ReputationError::Overflow)?;
+            aggregate.count = aggregate
+                .count
+                .checked_add(1)
+                .ok_or(ReputationError::Overflow)?;
+            Some(aggregate)
         };
 
         let rating = Rating {
@@ -467,21 +471,24 @@ impl ReputationContract {
         // rating, weighted by its amount. The escrow was
         // already read above to verify completion, so this costs no extra
         // cross-contract call and keeps `get_aggregate` a single storage read.
-        if already_counted {
-            env.storage()
-                .persistent()
-                .extend_ttl(&counted_key, TTL_THRESHOLD, TTL_EXTEND_TO);
-        } else if let Some(aggregate) = new_aggregate {
-            env.storage().persistent().set(&counted_key, &escrow_id);
-            env.storage()
-                .persistent()
-                .extend_ttl(&counted_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        match new_aggregate {
+            None => {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&counted_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            }
+            Some(aggregate) => {
+                env.storage().persistent().set(&counted_key, &escrow_id);
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&counted_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
-            let aggregate_key = DataKey::Aggregate(ratee.clone());
-            env.storage().persistent().set(&aggregate_key, &aggregate);
-            env.storage()
-                .persistent()
-                .extend_ttl(&aggregate_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+                let aggregate_key = DataKey::Aggregate(ratee.clone());
+                env.storage().persistent().set(&aggregate_key, &aggregate);
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&aggregate_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            }
         }
 
         Self::extend_instance(&env);
@@ -568,9 +575,9 @@ impl ReputationContract {
     /// Raw base units are not comparable across tokens (10 USDC is 10^8, ten
     /// 18-decimal tokens are 10^19) and overflow `u64` for 18-decimal jobs of
     /// ~18 tokens or more. Tokens with more than 7 decimals are divided down
-    /// (sub-10^-7 dust truncates, and a job that truncates to zero weight is
-    /// stored but not counted); tokens with fewer are scaled up. A non-positive
-    /// amount weighs zero without touching the token.
+    /// (sub-10^-7 dust truncates, and `submit` rejects a job that truncates to
+    /// zero weight with `ZeroWeight`); tokens with fewer are scaled up. A
+    /// non-positive amount weighs zero without touching the token.
     fn normalized_weight(env: &Env, token: &Address, amount: i128) -> Result<u64, ReputationError> {
         if amount <= 0 {
             return Ok(0);

@@ -205,7 +205,7 @@ fn duplicate_rating_is_rejected() {
 }
 
 #[test]
-fn zero_weight_rating_is_stored_but_not_counted() {
+fn zero_weight_rating_is_rejected_and_nothing_is_stored() {
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().set_timestamp(1_000);
@@ -231,11 +231,15 @@ fn zero_weight_rating_is_stored_but_not_counted() {
     let rep = ReputationContractClient::new(&env, &reputation);
     rep.init(&admin, &escrow);
 
-    rep.submit(&client, &freelancer, &0, &5);
+    let res = rep.try_submit(&client, &freelancer, &0, &5);
+    assert!(matches!(res, Err(Ok(ReputationError::ZeroWeight))));
     let aggregate = rep.get_aggregate(&freelancer);
     assert_eq!(aggregate.count, 0);
     assert_eq!(aggregate.weight, 0);
-    assert_eq!(rep.get_rating(&client, &0).score, 5);
+    assert!(matches!(
+        rep.try_get_rating(&client, &0),
+        Err(Ok(ReputationError::NotFound))
+    ));
 
     MockEscrowClient::new(&env, &escrow).set_total_amount(&1_000);
     rep.submit(&client, &freelancer, &1, &4);
@@ -710,17 +714,48 @@ fn same_whole_amount_weighs_the_same_across_token_decimals() {
 }
 
 #[test]
-fn sub_scale_dust_on_a_high_decimal_token_is_stored_but_not_counted() {
+fn sub_scale_dust_on_a_high_decimal_token_is_rejected() {
     let env = Env::default();
     let token = token_with_decimals(&env, 18);
     // 10^10 base units = 10^-8 tokens, below the 10^-7 weight resolution.
     let (rep, _, client, freelancer) = mock_rep(&env, &token, 10i128.pow(10));
 
-    rep.submit(&client, &freelancer, &0, &5);
-    assert_eq!(rep.get_rating(&client, &0).score, 5);
+    let res = rep.try_submit(&client, &freelancer, &0, &5);
+    assert!(matches!(res, Err(Ok(ReputationError::ZeroWeight))));
+    assert!(matches!(
+        rep.try_get_rating(&client, &0),
+        Err(Ok(ReputationError::NotFound))
+    ));
     let agg = rep.get_aggregate(&freelancer);
     assert_eq!(agg.count, 0);
     assert_eq!(agg.weight, 0);
+}
+
+#[test]
+fn dust_boundary_is_rejected_below_and_counted_at_the_minimum_weight() {
+    let env = Env::default();
+    // 18 decimals: the smallest countable job is 10^11 base units (weight 1).
+    let t18 = token_with_decimals(&env, 18);
+    let (rep, mock, client, freelancer) = mock_rep(&env, &t18, 10i128.pow(11) - 1);
+
+    let res = rep.try_submit(&client, &freelancer, &0, &5);
+    assert!(matches!(res, Err(Ok(ReputationError::ZeroWeight))));
+
+    mock.set_total_amount(&10i128.pow(11));
+    rep.submit(&client, &freelancer, &1, &5);
+    assert_eq!(rep.get_aggregate(&freelancer).weight, 1);
+
+    // 7 and 0 decimals never truncate: the smallest positive amount counts.
+    let t7 = token_with_decimals(&env, 7);
+    mock.set_token(&t7);
+    mock.set_total_amount(&1);
+    rep.submit(&client, &freelancer, &2, &5);
+    let t0 = token_with_decimals(&env, 0);
+    mock.set_token(&t0);
+    rep.submit(&client, &freelancer, &3, &5);
+    let agg = rep.get_aggregate(&freelancer);
+    assert_eq!(agg.count, 3);
+    assert_eq!(agg.weight, 1 + 1 + 10u64.pow(7));
 }
 
 #[test]
