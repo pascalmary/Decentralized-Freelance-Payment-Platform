@@ -804,6 +804,19 @@ fn get_rating_extends_rating_ttl_when_read_below_threshold() {
 }
 
 #[test]
+fn get_rating_extends_rating_counted_ttl_when_read_below_threshold() {
+    let f = setup();
+    let escrow_id = f.completed();
+    f.rep_client()
+        .submit(&f.client, &f.freelancer, &escrow_id, &5);
+    let key = DataKey::RatingCounted(f.freelancer.clone(), f.client.clone(), escrow_id);
+
+    let low = age_below_ttl_threshold(&f, &key);
+    f.rep_client().get_rating(&f.client, &escrow_id);
+    assert_ttl_refreshed(persistent_ttl(&f, &key), low);
+}
+
+#[test]
 fn get_aggregate_extends_aggregate_ttl_when_read_below_threshold() {
     let f = setup();
     let escrow_id = f.completed();

@@ -505,9 +505,10 @@ impl ReputationContract {
 
     /// Read a single rating (view).
     ///
-    /// Refreshes the rating's TTL when it exists, so a frequently read rating
-    /// does not silently archive, and returns `NotFound` without touching TTL
-    /// for a missing or already-archived entry.
+    /// Refreshes the rating's TTL (and its `RatingCounted` marker's) when it
+    /// exists, so a frequently read rating does not silently archive, and
+    /// returns `NotFound` without touching TTL for a missing or
+    /// already-archived entry.
     pub fn get_rating(env: Env, rater: Address, escrow_id: u64) -> Result<Rating, ReputationError> {
         let key = DataKey::Rating(rater, escrow_id);
         let rating: Option<Rating> = env.storage().persistent().get(&key);
@@ -516,6 +517,20 @@ impl ReputationContract {
                 env.storage()
                     .persistent()
                     .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+                // Keep the counted marker alive with its rating, so an archived
+                // marker cannot make the same rating look uncounted (#473).
+                let counted_key = DataKey::RatingCounted(
+                    rating.ratee.clone(),
+                    rating.rater.clone(),
+                    rating.escrow_id,
+                );
+                if env.storage().persistent().has(&counted_key) {
+                    env.storage().persistent().extend_ttl(
+                        &counted_key,
+                        TTL_THRESHOLD,
+                        TTL_EXTEND_TO,
+                    );
+                }
                 Ok(rating)
             }
             None => Err(ReputationError::NotFound),
