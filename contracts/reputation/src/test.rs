@@ -723,6 +723,36 @@ fn sub_scale_dust_on_a_high_decimal_token_is_stored_but_not_counted() {
     assert_eq!(agg.weight, 0);
 }
 
+#[test]
+fn aggregate_overflow_is_an_error_and_leaves_storage_unchanged() {
+    let env = Env::default();
+    let token = token_with_decimals(&env, 7);
+    // weight 10^19 < u64::MAX (~1.8e19), but score 5 * 10^19 overflows.
+    let (rep, mock, client, freelancer) = mock_rep(&env, &token, 10i128.pow(19));
+
+    let res = rep.try_submit(&client, &freelancer, &0, &5);
+    assert!(matches!(res, Err(Ok(ReputationError::Overflow))));
+    assert!(matches!(
+        rep.try_get_rating(&client, &0),
+        Err(Ok(ReputationError::NotFound))
+    ));
+    assert_eq!(rep.get_aggregate(&freelancer).count, 0);
+
+    // Score 1 fits once; a second 10^19 weight overflows the total instead of
+    // clamping it.
+    rep.submit(&client, &freelancer, &1, &1);
+    let before = rep.get_aggregate(&freelancer);
+    assert_eq!(before.total_score, 10u64.pow(19));
+    mock.set_total_amount(&10i128.pow(19));
+    let res = rep.try_submit(&client, &freelancer, &2, &1);
+    assert!(matches!(res, Err(Ok(ReputationError::Overflow))));
+    assert_eq!(rep.get_aggregate(&freelancer), before);
+    assert!(matches!(
+        rep.try_get_rating(&client, &2),
+        Err(Ok(ReputationError::NotFound))
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // persistent entry TTL and archival behavior
 // ---------------------------------------------------------------------------

@@ -415,6 +415,38 @@ impl ReputationContract {
             return Err(ReputationError::AlreadyRated);
         }
 
+        // The aggregate update is computed with checked math before any state is
+        // written, so an overflow fails the call and leaves the rating and
+        // aggregate storage untouched instead of silently clamping (#474).
+        let counted_key = DataKey::RatingCounted(ratee.clone(), rater.clone(), escrow_id);
+        let already_counted = env.storage().persistent().has(&counted_key);
+        let new_aggregate = if already_counted {
+            None
+        } else {
+            let weight = Self::normalized_weight(&env, &escrow.token, escrow.total_amount)?;
+            if weight == 0 {
+                None
+            } else {
+                let mut aggregate = Self::get_aggregate(env.clone(), ratee.clone());
+                let weighted_score = (score as u64)
+                    .checked_mul(weight)
+                    .ok_or(ReputationError::Overflow)?;
+                aggregate.total_score = aggregate
+                    .total_score
+                    .checked_add(weighted_score)
+                    .ok_or(ReputationError::Overflow)?;
+                aggregate.weight = aggregate
+                    .weight
+                    .checked_add(weight)
+                    .ok_or(ReputationError::Overflow)?;
+                aggregate.count = aggregate
+                    .count
+                    .checked_add(1)
+                    .ok_or(ReputationError::Overflow)?;
+                Some(aggregate)
+            }
+        };
+
         let rating = Rating {
             rater: rater.clone(),
             ratee: ratee.clone(),
@@ -435,32 +467,21 @@ impl ReputationContract {
         // rating, weighted by its amount. The escrow was
         // already read above to verify completion, so this costs no extra
         // cross-contract call and keeps `get_aggregate` a single storage read.
-        let counted_key = DataKey::RatingCounted(ratee.clone(), rater.clone(), escrow_id);
-        if env.storage().persistent().has(&counted_key) {
+        if already_counted {
             env.storage()
                 .persistent()
                 .extend_ttl(&counted_key, TTL_THRESHOLD, TTL_EXTEND_TO);
-        } else {
-            let weight = Self::normalized_weight(&env, &escrow.token, escrow.total_amount)?;
-            if weight > 0 {
-                env.storage().persistent().set(&counted_key, &escrow_id);
-                env.storage()
-                    .persistent()
-                    .extend_ttl(&counted_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        } else if let Some(aggregate) = new_aggregate {
+            env.storage().persistent().set(&counted_key, &escrow_id);
+            env.storage()
+                .persistent()
+                .extend_ttl(&counted_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
-                let mut aggregate = Self::get_aggregate(env.clone(), ratee.clone());
-                aggregate.total_score = aggregate
-                    .total_score
-                    .saturating_add((score as u64).saturating_mul(weight));
-                aggregate.weight = aggregate.weight.saturating_add(weight);
-                aggregate.count = aggregate.count.saturating_add(1);
-
-                let aggregate_key = DataKey::Aggregate(ratee.clone());
-                env.storage().persistent().set(&aggregate_key, &aggregate);
-                env.storage()
-                    .persistent()
-                    .extend_ttl(&aggregate_key, TTL_THRESHOLD, TTL_EXTEND_TO);
-            }
+            let aggregate_key = DataKey::Aggregate(ratee.clone());
+            env.storage().persistent().set(&aggregate_key, &aggregate);
+            env.storage()
+                .persistent()
+                .extend_ttl(&aggregate_key, TTL_THRESHOLD, TTL_EXTEND_TO);
         }
 
         Self::extend_instance(&env);
